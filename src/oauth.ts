@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Request, Response } from 'express';
 import { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
@@ -9,6 +11,7 @@ import {
   OAuthTokenRevocationRequest,
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
+import { renderAuthorizePage, renderOAuthErrorPage } from './ui';
 
 interface AuthCodeRecord {
   clientId: string;
@@ -33,21 +36,33 @@ interface TokenRecord {
   refreshToken: string;
 }
 
+interface SerializedTokenRecord {
+  clientId: string;
+  scopes: string[];
+  resource?: string;
+  expiresAt: number;
+  refreshToken: string;
+}
+
+interface SerializedRefreshRecord {
+  clientId: string;
+  scopes: string[];
+  resource?: string;
+}
+
+interface PersistedOAuthState {
+  clients: Record<string, OAuthClientInformationFull>;
+  accessTokens: Record<string, SerializedTokenRecord>;
+  refreshTokens: Record<string, SerializedRefreshRecord>;
+}
+
 const ACCESS_TOKEN_TTL_SECONDS = 3600;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const PENDING_AUTH_TTL_MS = 10 * 60 * 1000;
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+const DEFAULT_OAUTH_STATE_PATH = path.resolve(process.cwd(), '.data', 'oauth-state.json');
 
 /**
- * In-memory OAuth 2.1 server provider for MCP clients (supports Dynamic Client Registration + PKCE).
+ * File-backed OAuth 2.1 server provider for MCP clients (supports Dynamic Client Registration + PKCE).
  */
 export class GeminiMcpOAuthProvider implements OAuthServerProvider {
   private readonly clients = new Map<string, OAuthClientInformationFull>();
@@ -56,7 +71,83 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
   private readonly accessTokens = new Map<string, TokenRecord>();
   private readonly refreshTokens = new Map<string, { clientId: string; scopes: string[]; resource?: URL }>();
 
-  constructor(private readonly expectedSecret?: string) {}
+  constructor(
+    private readonly expectedSecret?: string,
+    private readonly storagePath: string = DEFAULT_OAUTH_STATE_PATH,
+    private readonly workspaceRoot: string = process.cwd()
+  ) {
+    this.loadState();
+  }
+
+  private loadState(): void {
+    if (!fs.existsSync(this.storagePath)) return;
+
+    try {
+      const raw = fs.readFileSync(this.storagePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedOAuthState>;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      for (const [clientId, client] of Object.entries(parsed.clients ?? {})) {
+        this.clients.set(clientId, client);
+      }
+
+      for (const [token, record] of Object.entries(parsed.accessTokens ?? {})) {
+        if (record.expiresAt < nowSec) continue;
+        this.accessTokens.set(token, {
+          clientId: record.clientId,
+          scopes: record.scopes,
+          resource: record.resource ? new URL(record.resource) : undefined,
+          expiresAt: record.expiresAt,
+          refreshToken: record.refreshToken,
+        });
+      }
+
+      for (const [token, record] of Object.entries(parsed.refreshTokens ?? {})) {
+        this.refreshTokens.set(token, {
+          clientId: record.clientId,
+          scopes: record.scopes,
+          resource: record.resource ? new URL(record.resource) : undefined,
+        });
+      }
+    } catch (error) {
+      console.warn(`Failed to load OAuth state from ${this.storagePath}:`, error);
+    }
+  }
+
+  private saveState(): void {
+    const dir = path.dirname(this.storagePath);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const state: PersistedOAuthState = {
+      clients: Object.fromEntries(this.clients.entries()),
+      accessTokens: Object.fromEntries(
+        Array.from(this.accessTokens.entries()).map(([token, record]) => [
+          token,
+          {
+            clientId: record.clientId,
+            scopes: record.scopes,
+            resource: record.resource?.toString(),
+            expiresAt: record.expiresAt,
+            refreshToken: record.refreshToken,
+          },
+        ])
+      ),
+      refreshTokens: Object.fromEntries(
+        Array.from(this.refreshTokens.entries()).map(([token, record]) => [
+          token,
+          {
+            clientId: record.clientId,
+            scopes: record.scopes,
+            resource: record.resource?.toString(),
+          },
+        ])
+      ),
+    };
+
+    const tempPath = `${this.storagePath}.tmp`;
+    fs.writeFileSync(tempPath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(tempPath, this.storagePath);
+  }
 
   get clientsStore(): OAuthRegisteredClientsStore {
     return {
@@ -68,6 +159,7 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
           client_id_issued_at: Math.floor(Date.now() / 1000),
         };
         this.clients.set(fullClient.client_id, fullClient);
+        this.saveState();
         return fullClient;
       },
     };
@@ -85,48 +177,16 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
       expiresAt: Date.now() + PENDING_AUTH_TTL_MS,
     });
 
-    const clientName = escapeHtml(client.client_name || client.client_id);
-    const requiresSecret = Boolean(this.expectedSecret);
-
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Authorize gemini-mcp</title>
-  <style>
-    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; margin: 0; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; width: min(420px, 90vw); box-shadow: 0 10px 30px rgba(0,0,0,0.4); }
-    h1 { margin: 0 0 8px; font-size: 1.25rem; }
-    p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; }
-    label { display: block; margin: 16px 0 6px; font-size: 0.85rem; color: #cbd5e1; }
-    input[type="password"] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem; }
-    .actions { display: flex; gap: 10px; margin-top: 20px; }
-    button { flex: 1; padding: 10px 14px; border-radius: 8px; border: 0; font-weight: 600; cursor: pointer; }
-    .approve { background: #3b82f6; color: #fff; }
-    .deny { background: #334155; color: #e2e8f0; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Authorize gemini-mcp</h1>
-    <p><strong>${clientName}</strong> requests access to your local workspace &amp; terminal tools.</p>
-    <form method="POST" action="/oauth/decision">
-      <input type="hidden" name="request_id" value="${escapeHtml(requestId)}" />
-      ${
-        requiresSecret
-          ? '<label for="secret">MCP_AUTH_TOKEN (from .env)</label><input id="secret" name="secret" type="password" required autofocus placeholder="Enter your MCP_AUTH_TOKEN" />'
-          : ''
-      }
-      <div class="actions">
-        <button class="deny" type="submit" name="decision" value="deny">Deny</button>
-        <button class="approve" type="submit" name="decision" value="approve">Approve</button>
-      </div>
-    </form>
-  </div>
-</body>
-</html>`);
+    res.send(
+      renderAuthorizePage({
+        requestId,
+        clientName: client.client_name || client.client_id,
+        scopes: params.scopes ?? [],
+        workspaceRoot: this.workspaceRoot,
+        requiresSecret: Boolean(this.expectedSecret),
+      })
+    );
   }
 
   handleAuthorizeDecision = (req: Request, res: Response): void => {
@@ -137,21 +197,31 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
     };
 
     if (!requestId) {
-      res.status(400).send('Missing request_id');
+      res.status(400).type('html').send(
+        renderOAuthErrorPage({
+          title: 'Missing authorization request',
+          message: 'No request identifier was provided. Restart the OAuth login from your MCP client.',
+        })
+      );
       return;
     }
 
     const pending = this.pendingAuths.get(requestId);
     if (!pending || pending.expiresAt < Date.now()) {
       this.pendingAuths.delete(requestId);
-      res.status(400).send('Authorization request expired or not found');
+      res.status(400).type('html').send(
+        renderOAuthErrorPage({
+          title: 'Authorization request expired',
+          message: 'This login request has expired or was already used. Start a new connection from your MCP client.',
+        })
+      );
       return;
     }
 
-    this.pendingAuths.delete(requestId);
     const redirectUrl = new URL(pending.params.redirectUri);
 
     if (decision !== 'approve') {
+      this.pendingAuths.delete(requestId);
       redirectUrl.searchParams.set('error', 'access_denied');
       redirectUrl.searchParams.set('error_description', 'User denied access');
       if (pending.params.state) redirectUrl.searchParams.set('state', pending.params.state);
@@ -160,9 +230,20 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
     }
 
     if (this.expectedSecret && secret !== this.expectedSecret) {
-      res.status(403).send('Invalid MCP_AUTH_TOKEN. Go back and try again.');
+      res.status(403).type('html').send(
+        renderAuthorizePage({
+          requestId,
+          clientName: pending.client.client_name || pending.client.client_id,
+          scopes: pending.params.scopes ?? [],
+          workspaceRoot: this.workspaceRoot,
+          requiresSecret: true,
+          errorMessage: 'Incorrect MCP_AUTH_TOKEN. Check your .env file and try again.',
+        })
+      );
       return;
     }
+
+    this.pendingAuths.delete(requestId);
 
     const code = randomUUID();
     this.authCodes.set(code, {
@@ -245,6 +326,7 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
     const nowSec = Math.floor(Date.now() / 1000);
     if (record.expiresAt < nowSec) {
       this.accessTokens.delete(token);
+      this.saveState();
       throw new InvalidTokenError('Access token expired');
     }
 
@@ -265,9 +347,12 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
     if (existing) {
       this.accessTokens.delete(request.token);
       this.refreshTokens.delete(existing.refreshToken);
+      this.saveState();
       return;
     }
-    this.refreshTokens.delete(request.token);
+    if (this.refreshTokens.delete(request.token)) {
+      this.saveState();
+    }
   }
 
   private issueTokens(clientId: string, scopes: string[], resource?: URL): OAuthTokens {
@@ -283,6 +368,7 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
       refreshToken,
     });
     this.refreshTokens.set(refreshToken, { clientId, scopes, resource });
+    this.saveState();
 
     return {
       access_token: accessToken,

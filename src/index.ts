@@ -11,6 +11,7 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { config } from './config';
 import { GeminiMcpOAuthProvider } from './oauth';
 import { registerWorkspaceTools } from './tools';
+import { renderStatusPage } from './ui';
 
 interface ActiveSession {
   server: McpServer;
@@ -56,7 +57,7 @@ app.use(corsMiddleware);
 
 const issuerUrl = new URL(config.publicUrl);
 const mcpResourceUrl = new URL('/mcp', issuerUrl);
-const oauthProvider = new GeminiMcpOAuthProvider(config.authToken);
+const oauthProvider = new GeminiMcpOAuthProvider(config.authToken, undefined, config.workspaceRoot);
 
 app.use(
   mcpAuthRouter({
@@ -65,13 +66,13 @@ app.use(
     resourceServerUrl: mcpResourceUrl,
     resourceName: 'gemini-mcp',
     scopesSupported: ['mcp:tools'],
-  })
+  }),
 );
 
 app.post(
   '/oauth/decision',
   express.urlencoded({ extended: false }),
-  oauthProvider.handleAuthorizeDecision
+  oauthProvider.handleAuthorizeDecision,
 );
 
 app.use(express.json({ limit: '4mb' }));
@@ -79,6 +80,17 @@ app.use(express.json({ limit: '4mb' }));
 const mcpBearerAuth = requireBearerAuth({
   verifier: oauthProvider,
   resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpResourceUrl),
+});
+
+app.get('/', (_req, res) => {
+  res.type('html').send(
+    renderStatusPage({
+      endpointUrl: mcpResourceUrl.toString(),
+      workspaceRoot: config.workspaceRoot,
+      authEnabled: Boolean(config.authToken),
+      tools: ['run_command', 'list_dir', 'read_file', 'write_file', 'edit_file'],
+    })
+  );
 });
 
 app.get('/health', (_req, res) => {
@@ -107,14 +119,19 @@ app.post('/mcp', mcpBearerAuth, async (req, res) => {
     }
 
     if (!isInitializeRequest(req.body)) {
-      jsonRpcError(res, 400, -32000, 'Bad Request: missing mcp-session-id for non-initialize request');
+      jsonRpcError(
+        res,
+        400,
+        -32000,
+        'Bad Request: missing mcp-session-id for non-initialize request',
+      );
       return;
     }
 
     const server = createMcpServer();
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (newSessionId) => {
+      onsessioninitialized: newSessionId => {
         sessions.set(newSessionId, { server, transport });
       },
     });
@@ -175,6 +192,8 @@ app.listen(config.port, config.host, () => {
   console.log(`MCP endpoint: ${mcpResourceUrl.toString()}`);
   console.log(`Workspace root: ${config.workspaceRoot}`);
   if (!config.authToken) {
-    console.warn('WARNING: MCP_AUTH_TOKEN is not set! OAuth consent page will not require a password.');
+    console.warn(
+      'WARNING: MCP_AUTH_TOKEN is not set! OAuth consent page will not require a password.',
+    );
   }
 });

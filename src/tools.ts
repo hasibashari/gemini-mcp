@@ -17,7 +17,9 @@ function resolveWorkspacePath(targetPath: string, workspaceRoot: string): string
   const relative = path.relative(workspaceRoot, resolved);
 
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(`Access denied: path "${targetPath}" is outside WORKSPACE_ROOT (${workspaceRoot})`);
+    throw new Error(
+      `Access denied: path "${targetPath}" is outside WORKSPACE_ROOT (${workspaceRoot})`,
+    );
   }
 
   return resolved;
@@ -46,7 +48,10 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
       description: 'Execute a shell command inside the configured workspace directory.',
       inputSchema: {
         command: z.string().min(1).describe('Shell command to execute'),
-        cwd: z.string().optional().describe('Optional working directory relative to WORKSPACE_ROOT'),
+        cwd: z
+          .string()
+          .optional()
+          .describe('Optional working directory relative to WORKSPACE_ROOT'),
       },
     },
     async ({ command, cwd }) => {
@@ -85,7 +90,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
 
         return textResult(details, true);
       }
-    }
+    },
   );
 
   server.registerTool(
@@ -103,13 +108,13 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
         const entries = await fs.readdir(target, { withFileTypes: true });
         const lines = entries
           .sort((a, b) => a.name.localeCompare(b.name))
-          .map((entry) => `${entry.isDirectory() ? '[DIR] ' : '[FILE]'} ${entry.name}`);
+          .map(entry => `${entry.isDirectory() ? '[DIR] ' : '[FILE]'} ${entry.name}`);
 
         return textResult(lines.length > 0 ? lines.join('\n') : '(empty directory)');
       } catch (err: unknown) {
         return textResult(`Failed to list directory: ${(err as Error).message}`, true);
       }
-    }
+    },
   );
 
   server.registerTool(
@@ -143,7 +148,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
       } catch (err: unknown) {
         return textResult(`Failed to read file: ${(err as Error).message}`, true);
       }
-    }
+    },
   );
 
   server.registerTool(
@@ -165,7 +170,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
       } catch (err: unknown) {
         return textResult(`Failed to write file: ${(err as Error).message}`, true);
       }
-    }
+    },
   );
 
   server.registerTool(
@@ -177,7 +182,11 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
         filePath: z.string().min(1).describe('File path relative to WORKSPACE_ROOT'),
         target: z.string().min(1).describe('Exact existing text to replace'),
         replacement: z.string().describe('Replacement text'),
-        replaceAll: z.boolean().optional().default(false).describe('Replace all occurrences if true'),
+        replaceAll: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Replace all occurrences if true'),
       },
     },
     async ({ filePath, target, replacement, replaceAll }) => {
@@ -193,7 +202,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
         if (occurrences > 1 && !replaceAll) {
           return textResult(
             `Target text matched ${occurrences} times in ${filePath}. Provide more context or set replaceAll=true.`,
-            true
+            true,
           );
         }
 
@@ -202,10 +211,12 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
           : content.replace(target, replacement);
 
         await fs.writeFile(resolved, updated, 'utf8');
-        return textResult(`Successfully updated ${resolved} (${replaceAll ? occurrences : 1} replacement(s))`);
+        return textResult(
+          `Successfully updated ${resolved} (${replaceAll ? occurrences : 1} replacement(s))`,
+        );
       } catch (err: unknown) {
         return textResult(`Failed to edit file: ${(err as Error).message}`, true);
       }
-    }
+    },
   );
 }
