@@ -528,17 +528,18 @@ export interface StatusPageOptions {
   endpointUrl: string;
   workspaceRoot: string;
   authEnabled: boolean;
-  tools: string[];
+  tools: readonly string[];
+  version?: string;
 }
 
 export function renderStatusPage(options: StatusPageOptions): string {
-  const { endpointUrl, workspaceRoot, authEnabled, tools } = options;
+  const { endpointUrl, workspaceRoot, authEnabled, tools, version } = options;
 
   const body = `
     <header class="panel-header">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true"></span>
-        <span>gemini-mcp</span>
+        <span>gemini-mcp${version ? ` v${escapeHtml(version)}` : ''}</span>
       </div>
       <span class="badge badge-live">
         <span class="dot-live" aria-hidden="true"></span>

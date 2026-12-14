@@ -1,98 +1,16 @@
-import { exec } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { AppConfig } from './config';
+import type { AppConfig } from '../config/index.js';
+import {
+  MAX_FILE_BYTES,
+  resolveWorkspacePath,
+  textResult,
+  truncateText,
+} from './workspace.js';
 
-const execAsync = promisify(exec);
-const MAX_OUTPUT_CHARS = 50_000;
-
-/**
- * Resolves a user-supplied path and ensures it stays inside workspaceRoot.
- */
-function resolveWorkspacePath(targetPath: string, workspaceRoot: string): string {
-  const resolved = path.resolve(workspaceRoot, targetPath);
-  const relative = path.relative(workspaceRoot, resolved);
-
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(
-      `Access denied: path "${targetPath}" is outside WORKSPACE_ROOT (${workspaceRoot})`,
-    );
-  }
-
-  return resolved;
-}
-
-function truncateText(text: string): string {
-  if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return `${text.slice(0, MAX_OUTPUT_CHARS)}\n\n... [truncated ${text.length - MAX_OUTPUT_CHARS} chars]`;
-}
-
-function textResult(text: string, isError = false) {
-  return {
-    content: [{ type: 'text' as const, text }],
-    ...(isError ? { isError: true } : {}),
-  };
-}
-
-/**
- * Registers terminal and filesystem tools on the given McpServer instance.
- */
-export function registerWorkspaceTools(server: McpServer, config: AppConfig): void {
-  server.registerTool(
-    'run_command',
-    {
-      title: 'Run Terminal Command',
-      description: 'Execute a shell command inside the configured workspace directory.',
-      inputSchema: {
-        command: z.string().min(1).describe('Shell command to execute'),
-        cwd: z
-          .string()
-          .optional()
-          .describe('Optional working directory relative to WORKSPACE_ROOT'),
-      },
-    },
-    async ({ command, cwd }) => {
-      try {
-        const workDir = cwd
-          ? resolveWorkspacePath(cwd, config.workspaceRoot)
-          : config.workspaceRoot;
-
-        const { stdout, stderr } = await execAsync(command, {
-          cwd: workDir,
-          timeout: config.commandTimeoutMs,
-          maxBuffer: 5 * 1024 * 1024,
-        });
-
-        const parts: string[] = [`cwd: ${workDir}`, 'exit_code: 0'];
-        if (stdout) parts.push(`stdout:\n${truncateText(stdout)}`);
-        if (stderr) parts.push(`stderr:\n${truncateText(stderr)}`);
-        if (!stdout && !stderr) parts.push('(no output)');
-
-        return textResult(parts.join('\n\n'));
-      } catch (err: unknown) {
-        const error = err as {
-          code?: number | string;
-          stdout?: string;
-          stderr?: string;
-          message?: string;
-        };
-        const details = [
-          `Command failed: ${error.message ?? String(err)}`,
-          error.code !== undefined ? `exit_code: ${error.code}` : '',
-          error.stdout ? `stdout:\n${truncateText(error.stdout)}` : '',
-          error.stderr ? `stderr:\n${truncateText(error.stderr)}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n');
-
-        return textResult(details, true);
-      }
-    },
-  );
-
+export function registerFilesystemTools(server: McpServer, config: AppConfig): void {
   server.registerTool(
     'list_dir',
     {
@@ -104,7 +22,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
     },
     async ({ dirPath }) => {
       try {
-        const target = resolveWorkspacePath(dirPath, config.workspaceRoot);
+        const target = await resolveWorkspacePath(dirPath, config.workspaceRoot);
         const entries = await fs.readdir(target, { withFileTypes: true });
         const lines = entries
           .sort((a, b) => a.name.localeCompare(b.name))
@@ -130,7 +48,15 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
     },
     async ({ filePath, startLine, endLine }) => {
       try {
-        const target = resolveWorkspacePath(filePath, config.workspaceRoot);
+        const target = await resolveWorkspacePath(filePath, config.workspaceRoot);
+        const stats = await fs.stat(target);
+        if (stats.size > MAX_FILE_BYTES) {
+          return textResult(
+            `Failed to read file: file size (${stats.size} bytes) exceeds ${MAX_FILE_BYTES} bytes limit`,
+            true,
+          );
+        }
+
         const content = await fs.readFile(target, 'utf8');
 
         if (startLine !== undefined || endLine !== undefined) {
@@ -163,7 +89,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
     },
     async ({ filePath, content }) => {
       try {
-        const target = resolveWorkspacePath(filePath, config.workspaceRoot);
+        const target = await resolveWorkspacePath(filePath, config.workspaceRoot);
         await fs.mkdir(path.dirname(target), { recursive: true });
         await fs.writeFile(target, content, 'utf8');
         return textResult(`Successfully wrote ${target}`);
@@ -191,7 +117,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
     },
     async ({ filePath, target, replacement, replaceAll }) => {
       try {
-        const resolved = resolveWorkspacePath(filePath, config.workspaceRoot);
+        const resolved = await resolveWorkspacePath(filePath, config.workspaceRoot);
         const content = await fs.readFile(resolved, 'utf8');
 
         if (!content.includes(target)) {
@@ -208,7 +134,7 @@ export function registerWorkspaceTools(server: McpServer, config: AppConfig): vo
 
         const updated = replaceAll
           ? content.split(target).join(replacement)
-          : content.replace(target, replacement);
+          : content.replace(target, () => replacement);
 
         await fs.writeFile(resolved, updated, 'utf8');
         return textResult(
