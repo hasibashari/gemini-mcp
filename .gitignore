@@ -1,4 +1,6 @@
-.env*
+# Environment variables
+.env
+
 node_modules/
 dist/
 .data/
