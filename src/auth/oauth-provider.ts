@@ -46,9 +46,9 @@ function timingSafeMatch(actual: string, expected: string): boolean {
   return timingSafeEqual(actualHash, expectedHash);
 }
 
-function pruneExpired<T extends { expiresAt: number }>(map: Map<string, T>, nowMs: number): void {
+function pruneExpired<T extends { expiresAt: number }>(map: Map<string, T>, now: number): void {
   for (const [key, entry] of map.entries()) {
-    if (entry.expiresAt < nowMs) {
+    if (entry.expiresAt < now) {
       map.delete(key);
     }
   }
@@ -306,9 +306,12 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
   }
 
   private issueTokens(clientId: string, scopes: string[], resource?: URL): OAuthTokens {
+    const nowSec = Math.floor(Date.now() / 1000);
+    pruneExpired(this.accessTokens, nowSec);
+
     const accessToken = randomUUID();
     const refreshToken = randomUUID();
-    const expiresAt = Math.floor(Date.now() / 1000) + ACCESS_TOKEN_TTL_SECONDS;
+    const expiresAt = nowSec + ACCESS_TOKEN_TTL_SECONDS;
 
     this.accessTokens.set(accessToken, {
       clientId,

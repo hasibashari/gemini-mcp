@@ -44,16 +44,14 @@ export class McpSessionManager {
     });
     registerWorkspaceTools(server, this.config);
 
-    let session!: ActiveSession;
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: newSessionId => {
-        session = {
+        this.sessions.set(newSessionId, {
           server,
           transport,
           lastActivityAt: Date.now(),
-        };
-        this.sessions.set(newSessionId, session);
+        });
       },
     });
 
