@@ -296,18 +296,35 @@ export class GeminiMcpOAuthProvider implements OAuthServerProvider {
     const existing = this.accessTokens.get(request.token);
     if (existing) {
       this.accessTokens.delete(request.token);
-      this.refreshTokens.delete(existing.refreshToken);
+      this.pruneRefreshTokensForClient(existing.clientId);
       this.persistState();
       return;
     }
-    if (this.refreshTokens.delete(request.token)) {
+
+    const existingRefresh = this.refreshTokens.get(request.token);
+    if (existingRefresh) {
+      for (const [accessToken, record] of this.accessTokens.entries()) {
+        if (record.refreshToken === request.token) {
+          this.accessTokens.delete(accessToken);
+        }
+      }
+      this.pruneRefreshTokensForClient(existingRefresh.clientId);
       this.persistState();
+    }
+  }
+
+  private pruneRefreshTokensForClient(clientId: string): void {
+    for (const [token, record] of this.refreshTokens.entries()) {
+      if (record.clientId === clientId) {
+        this.refreshTokens.delete(token);
+      }
     }
   }
 
   private issueTokens(clientId: string, scopes: string[], resource?: URL): OAuthTokens {
     const nowSec = Math.floor(Date.now() / 1000);
     pruneExpired(this.accessTokens, nowSec);
+    this.pruneRefreshTokensForClient(clientId);
 
     const accessToken = randomUUID();
     const refreshToken = randomUUID();
